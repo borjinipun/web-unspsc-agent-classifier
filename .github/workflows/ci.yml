@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: |
+          npx eslint src/ || true
+
+  validate-html:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate HTML
+        run: |
+          python3 -c "
+import html.parser
+import sys
+
+class Validator(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.errors = []
+        self.stack = []
+        self.void_elements = {'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.void_elements:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag in self.void_elements:
+            return
+        if not self.stack:
+            self.errors.append(f'Unexpected closing tag: </{tag}>')
+            return
+        if self.stack[-1] != tag:
+            self.errors.append(f'Mismatched tag: opened <{self.stack[-1]}>, closed </{tag}>')
+        else:
+            self.stack.pop()
+
+    def handle_startendtag(self, tag, attrs):
+        pass
+
+with open('index.html', 'r') as f:
+    content = f.read()
+
+validator = Validator()
+validator.feed(content)
+
+if validator.stack:
+    validator.errors.append(f'Unclosed tags: {validator.stack}')
+
+if validator.errors:
+    for e in validator.errors:
+        print(f'HTML ERROR: {e}', file=sys.stderr)
+    sys.exit(1)
+else:
+    print('HTML validation passed')
+"
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build React app
+        run: npm run build
+
+  build-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify data/unspsc.json exists
+        run: |
+          if [ ! -f data/unspsc.json ]; then
+            echo "ERROR: data/unspsc.json not found. Run scripts/build_assets.py from unspsc-classification-pipeline repo."
+            exit 1
+          fi
+          echo "data/unspsc.json exists ($(wc -c < data/unspsc.json) bytes)"

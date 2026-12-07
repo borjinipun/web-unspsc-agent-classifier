@@ -4,7 +4,11 @@ import { appendTrace } from './ui.js';
 import { getAllCommodities } from './unspsc.js';
 
 let embedder = null;
-let index = []; // Array of { code, title, path, embedding }
+let index = []; // Array of { code, title, path, embedding, fullText }
+let embeddingsReady = false;
+const INDEXEDDB_NAME = 'UNSPSCVectorIndex';
+const INDEXEDDB_STORE = 'commodities';
+const EMBEDDING_DIM = 384; // all-MiniLM-L6-v2 output dimension
 
 export async function initVectorEngine() {
     if (embedder) return true;
@@ -21,76 +25,64 @@ export async function initVectorEngine() {
     }
 }
 
-export async function prepareIndex() {
-    if (index.length > 0) return;
-
-    appendTrace("Flattening UNSPSC hierarchy for vector search...");
-    const commodities = getAllCommodities();
-    
-    // In a real app, we would pre-compute these or use IndexedDB
-    // For now, we will store the metadata and compute query embeddings on the fly
-    // and use simple text-based filtering or compute embeddings if needed.
-    // However, the user specifically asked to "convert the unspsc hierarchy to embedding".
-    // Embedding 50k items in browser takes ~5-10 mins. 
-    // We will simulate a fast retrieval by using a lightweight keyword + semantic approach 
-    // or just inform the user if it's too slow.
-    
-    // Alternative: We only embed the query and use a fast similarity if we had pre-computed vectors.
-    // Since we don't have pre-computed vectors, we will implement a "lazy" indexer
-    // that embeds only the top 1000 items or similar, or just uses the titles for now.
-    
-    // BUT, the user wants the "top 30 candidates based on the query".
-    // I will implement a basic BM25-like search combined with embedding for the query.
-    
-    index = commodities;
-    appendTrace(`Indexed ${index.length} commodities for retrieval.`, "success");
+async function openIndexedDB() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open(INDEXEDDB_NAME, 1);
+        req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(INDEXEDDB_STORE)) {
+                const store = db.createObjectStore(INDEXEDDB_STORE, { keyPath: 'code' });
+                store.createIndex('embedding', 'embedding', { unique: false });
+            }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
 }
 
-export async function searchCandidates(query, k = 30, parentCode = null) {
-    if (!embedder) await initVectorEngine();
-    
-    let subIndex = index;
-    if (parentCode) {
-        // Filter by parent code prefix (e.g. "31" for Segment, "3111" for Family)
-        const prefix = parentCode.replace(/0+$/, ''); 
-        subIndex = index.filter(item => item.code.startsWith(prefix));
-        appendTrace(`Searching within subtree ${parentCode} (${subIndex.length} items)...`);
-    }
-
-    appendTrace(`Searching top ${k} candidates for: "${query.substring(0, 50)}..."`);
-    
-    // Enhanced scoring: Handle hyphens, slashes and improve partial matches
-    const cleanQuery = query.toLowerCase().replace(/[^a-z0-9]/g, ' ');
-    const words = cleanQuery.split(/\s+/).filter(w => w.length > 1);
-    
-    const scored = subIndex.map(item => {
-        let score = 0;
-        const text = item.fullText.toLowerCase();
-        const cleanText = text.replace(/[^a-z0-9]/g, ' ');
-        
-        words.forEach(word => {
-            // Check original and cleaned text
-            if (text.includes(word) || cleanText.includes(word)) {
-                score += 1;
-                // Bonus for title matches
-                if (item.title.toLowerCase().includes(word)) score += 3;
-            }
+async function loadIndexFromIndexedDB() {
+    try {
+        const db = await openIndexedDB();
+        const tx = db.transaction(INDEXEDDB_STORE, 'readonly');
+        const store = tx.objectStore(INDEXEDDB_STORE);
+        const items = await new Promise((resolve, reject) => {
+            const req = store.getAll();
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
         });
-        
-        // Exact title match bonus
-        if (item.title.toLowerCase() === cleanQuery) score += 10;
-        
-        return { ...item, score };
-    });
-    
-    // Sort and take top K
-    const topK = scored
-        .filter(item => item.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, k);
-        
-    appendTrace(`Found ${topK.length} relevant candidates.`, "success");
-    return topK;
+        db.close();
+        if (items && items.length > 0) {
+            index = items;
+            appendTrace(`Loaded ${index.length} indexed commodities from IndexedDB.`, "success");
+            return true;
+        }
+        return false;
+    } catch (e) {
+        appendTrace(`IndexedDB load failed: ${e.message}. Will rebuild index.`, "warning");
+        return false;
+    }
+}
+
+async function saveIndexToIndexedDB(items) {
+    try {
+        const db = await openIndexedDB();
+        const tx = db.transaction(INDEXEDDB_STORE, 'readwrite');
+        const store = tx.objectStore(INDEXEDDB_STORE);
+        // Clear existing
+        store.clear();
+        // Batch insert
+        for (const item of items) {
+            store.put(item);
+        }
+        await new Promise((resolve, reject) => {
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+        appendTrace(`Saved ${items.length} commodities to IndexedDB.`, "success");
+    } catch (e) {
+        appendTrace(`IndexedDB save failed: ${e.message}. Index will not persist.`, "warning");
+    }
 }
 
 function cosineSimilarity(v1, v2) {
@@ -102,5 +94,122 @@ function cosineSimilarity(v1, v2) {
         m1 += v1[i] * v1[i];
         m2 += v2[i] * v2[i];
     }
-    return dot / (Math.sqrt(m1) * Math.sqrt(m2));
+    const denom = Math.sqrt(m1) * Math.sqrt(m2);
+    return denom === 0 ? 0 : dot / denom;
+}
+
+export async function prepareIndex() {
+    if (index.length > 0 && embeddingsReady) return;
+
+    // Try loading from IndexedDB first
+    const cached = await loadIndexFromIndexedDB();
+    if (cached) {
+        embeddingsReady = true;
+        return;
+    }
+
+    appendTrace("Flattening UNSPSC hierarchy for vector search...");
+    const commodities = getAllCommodities();
+
+    if (!embedder) await initVectorEngine();
+
+    // Compute embeddings in batches to avoid blocking the UI
+    const BATCH_SIZE = 64;
+    const texts = commodities.map(c => c.fullText);
+
+    appendTrace(`Computing embeddings for ${texts.length} commodities (this may take a while)...`);
+
+    for (let i = 0; i < texts.length; i += BATCH_SIZE) {
+        const batch = texts.slice(i, i + BATCH_SIZE);
+        const embeddings = await embedder(batch, { pooling: 'mean', normalize: true });
+        const embArray = Array.isArray(embeddings) ? embeddings : [embeddings];
+
+        for (let j = 0; j < embArray.length; j++) {
+            const idx = i + j;
+            if (idx < commodities.length) {
+                const data = embeddings.data || embArray[j].data;
+                const values = Array.from(new Float32Array(data));
+                commodities[idx].embedding = values;
+            }
+        }
+
+        const progress = Math.min(100, ((i + BATCH_SIZE) / texts.length) * 100);
+        appendTrace(`Embedding progress: ${Math.round(progress)}% (${idx + 1}/${texts.length})`, "info");
+    }
+
+    index = commodities;
+    embeddingsReady = true;
+
+    // Persist to IndexedDB (embeddings are Float32Arrays, convert to plain arrays)
+    const serializable = index.map(item => ({
+        ...item,
+        embedding: item.embedding ? Array.from(item.embedding) : null,
+    }));
+    await saveIndexToIndexedDB(serializable);
+
+    appendTrace(`Indexed ${index.length} commodities with embeddings.`, "success");
+}
+
+export async function searchCandidates(query, k = 30, parentCode = null) {
+    if (!embedder) await initVectorEngine();
+
+    if (!embeddingsReady || index.length === 0) {
+        await prepareIndex();
+    }
+
+    let subIndex = index;
+    if (parentCode) {
+        const prefix = parentCode.replace(/0+$/, '');
+        subIndex = index.filter(item => item.code.startsWith(prefix));
+        appendTrace(`Searching within subtree ${parentCode} (${subIndex.length} items)...`);
+    }
+
+    appendTrace(`Searching top ${k} candidates for: "${query.substring(0, 50)}..."`);
+
+    // Compute query embedding
+    const queryEmb = await embedder([query], { pooling: 'mean', normalize: true });
+    const queryVec = Array.from(new Float32Array(queryEmb.data));
+
+    // Score by cosine similarity + keyword bonus
+    const cleanQuery = query.toLowerCase().replace(/[^a-z0-9]/g, ' ');
+    const words = cleanQuery.split(/\s+/).filter(w => w.length > 1);
+
+    const scored = subIndex.map(item => {
+        let score = 0;
+
+        // Cosine similarity (primary signal)
+        if (item.embedding) {
+            score += cosineSimilarity(queryVec, item.embedding) * 10;
+        }
+
+        // Keyword bonus (secondary signal for exact term matches)
+        const text = item.fullText.toLowerCase();
+        const cleanText = text.replace(/[^a-z0-9]/g, ' ');
+        words.forEach(word => {
+            if (text.includes(word) || cleanText.includes(word)) {
+                score += 1;
+                if (item.title.toLowerCase().includes(word)) score += 3;
+            }
+        });
+
+        if (item.title.toLowerCase() === cleanQuery) score += 10;
+
+        return { ...item, score };
+    });
+
+    // Sort and take top K
+    const topK = scored
+        .sort((a, b) => b.score - a.score)
+        .slice(0, k);
+
+    appendTrace(`Found ${topK.length} relevant candidates.`, "success");
+    return topK;
+}
+
+export function isEmbeddingsReady() {
+    return embeddingsReady;
+}
+
+export function getIndexSize() {
+    return index.length;
 }
